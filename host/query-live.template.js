@@ -1,11 +1,17 @@
-// Runs inside the selected app process. Read-only ProductDetails query; never starts a purchase flow.
+// Plan Probe — Frida payload.
+// Loads the Billing module in an isolated class loader, asks Play for the
+// requested product IDs and publishes the result back to Plan Probe.
+// Read-only unless mode == "launch", which only opens the normal Play checkout.
 var CONFIG = __PLANPROBE_CONFIG__;
 
 Java.perform(function () {
     var TAG = "PlanProbeLive";
+    var RESULT_ACTION = "com.kilocode.planprobe.LIVE_RESULT";
+    var APP_PACKAGE = "com.kilocode.planprobe";
     var suffix = String(CONFIG.requestId).replace(/[^A-Za-z0-9_]/g, "").slice(0, 20);
     if (!/^[A-Za-z_]/.test(suffix)) suffix = "R" + suffix;
     var classPrefix = "com.planprobe.inject.";
+    var completed = false;
 
     var Log = Java.use("android.util.Log");
     var ActivityThread = Java.use("android.app.ActivityThread");
@@ -28,8 +34,45 @@ Java.perform(function () {
         } catch (_) { }
     }
 
+    function publish(result) {
+        if (completed) return;
+        completed = true;
+        sendToHost("planprobe_result", result);
+        try {
+            var app = ActivityThread.currentApplication();
+            if (app == null) throw new Error("Application context não disponível");
+            var context = app.getApplicationContext();
+            var jsonStr = JSON.stringify(result);
+            if (jsonStr.length <= 450000) {
+                var intent = Intent.$new();
+                intent.setAction(RESULT_ACTION);
+                intent.setComponent(ComponentName.$new(
+                    APP_PACKAGE,
+                    APP_PACKAGE + ".LiveResultReceiver"
+                ));
+                intent.putExtra("result_json", jsonStr);
+                context.sendBroadcast(intent);
+                log("RESULT_SENT:" + CONFIG.requestId + ":products=" + result.products.length);
+            } else {
+                log("RESULT_HOST_ONLY:" + CONFIG.requestId + ":size=" + jsonStr.length);
+            }
+            try {
+                var openUi = Intent.$new();
+                openUi.setClassName(APP_PACKAGE, APP_PACKAGE + ".ScannerActivity");
+                openUi.setFlags(0x10000000 | 0x04000000);
+                context.startActivity(openUi);
+            } catch (openError) {
+                log("OPEN_UI_ERROR:" + openError);
+            }
+        } catch (e) {
+            log("PUBLISH_ERROR:" + CONFIG.requestId + ":" + e);
+        }
+        log("QUERY_DONE:" + CONFIG.requestId);
+        sendToHost("planprobe_done", { requestId: CONFIG.requestId });
+    }
+
     function fail(message, code) {
-        var result = {
+        publish({
             requestId: CONFIG.requestId,
             packageName: CONFIG.packageName,
             error: String(message),
@@ -38,43 +81,10 @@ Java.perform(function () {
             capturedIds: [],
             batchErrors: [],
             unreturnedIds: CONFIG.productIds || []
-        };
-        publish(result);
+        });
     }
 
-    function publish(result) {
-        sendToHost("planprobe_result", result);
-        try {
-            var app = ActivityThread.currentApplication();
-            if (app == null) throw new Error("Application context ainda não está disponível");
-            var context = app.getApplicationContext();
-            var jsonStr = JSON.stringify(result);
-            if (jsonStr.length <= 450000) {
-                var intent = Intent.$new();
-                intent.setAction("com.kilocode.planprobe.LIVE_RESULT");
-                intent.setComponent(ComponentName.$new(
-                    "com.kilocode.planprobe",
-                    "com.kilocode.planprobe.LiveResultReceiver"
-                ));
-                intent.putExtra("result_json", jsonStr);
-                context.sendBroadcast(intent);
-                log("RESULT_SENT:" + CONFIG.requestId + ":products=" + result.products.length);
-            } else {
-                log("RESULT_HOST_ONLY:" + CONFIG.requestId + ":size=" + jsonStr.length);
-            }
-
-            var openUi = Intent.$new();
-            openUi.setClassName("com.kilocode.planprobe", "com.kilocode.planprobe.ScannerActivity");
-            openUi.setFlags(0x10000000 | 0x04000000);
-            context.startActivity(openUi);
-            log("QUERY_DONE:" + CONFIG.requestId);
-            sendToHost("planprobe_done", { requestId: CONFIG.requestId });
-        } catch (e) {
-            log("PUBLISH_ERROR:" + CONFIG.requestId + ":" + e);
-            sendToHost("planprobe_done", { requestId: CONFIG.requestId, publishError: String(e) });
-        }
-    }
-
+    // ------------------------------------------------------- passive capture
     function installPassiveHooks(capturedMap) {
         var ignored = {
             "com.android.vending.billing.IInAppBillingService": true,
@@ -114,6 +124,7 @@ Java.perform(function () {
         try {
             var BinderProxy = Java.use("android.os.BinderProxy");
             BinderProxy.transact.implementation = function (code, data, reply, flags) {
+                var result;
                 try {
                     if (data != null && this.getInterfaceDescriptor() === "com.android.vending.billing.IInAppBillingService") {
                         var pos = data.dataPosition();
@@ -121,7 +132,15 @@ Java.perform(function () {
                         data.setDataPosition(pos);
                     }
                 } catch (_) { }
-                return this.transact(code, data, reply, flags);
+                result = this.transact(code, data, reply, flags);
+                try {
+                    if (reply != null && this.getInterfaceDescriptor() === "com.android.vending.billing.IInAppBillingService") {
+                        var rpos = reply.dataPosition();
+                        scanParcelBytes(reply.marshall());
+                        reply.setDataPosition(rpos);
+                    }
+                } catch (_) { }
+                return result;
             };
         } catch (_) { }
 
@@ -135,9 +154,7 @@ Java.perform(function () {
                         if (s.indexOf("sku") >= 0 || s.indexOf("product") >= 0 || s.indexOf("plan") >= 0) {
                             kvRe.lastIndex = 0;
                             var m;
-                            while ((m = kvRe.exec(s)) !== null) {
-                                recordId(m[1]);
-                            }
+                            while ((m = kvRe.exec(s)) !== null) recordId(m[1]);
                         }
                     }
                 } catch (_) { }
@@ -146,8 +163,9 @@ Java.perform(function () {
         } catch (_) { }
     }
 
+    // ------------------------------------------------------------ main query
     function runQuery() {
-        var app = Java.use("android.app.ActivityThread").currentApplication();
+        var app = ActivityThread.currentApplication();
         var context = app == null ? null : app.getApplicationContext();
         if (context == null) {
             fail("O processo alvo ainda não tem Application context.");
@@ -156,9 +174,7 @@ Java.perform(function () {
 
         var isLaunchMode = CONFIG.mode === "launch";
         var capturedMap = {};
-        if (!isLaunchMode && CONFIG.passiveCapture) {
-            installPassiveHooks(capturedMap);
-        }
+        if (!isLaunchMode && CONFIG.passiveCapture) installPassiveHooks(capturedMap);
 
         var DexClassLoader = Java.use("dalvik.system.DexClassLoader");
         var ClassLoader = Java.use("java.lang.ClassLoader");
@@ -169,41 +185,55 @@ Java.perform(function () {
         var Handler = Java.use("android.os.Handler");
         var Looper = Java.use("android.os.Looper");
 
+        var systemLoader = ClassLoader.getSystemClassLoader();
+        // Use the boot loader as parent so the injected Billing classes never
+        // resolve to the target app's own (possibly different) Billing version.
+        var parentLoader = systemLoader.getParent();
         var loader = DexClassLoader.$new(
             CONFIG.moduleApk,
             context.getCodeCacheDir().getAbsolutePath(),
             null,
-            ClassLoader.getSystemClassLoader()
+            parentLoader
         );
 
-        Java.classFactory.loader = loader;
-        var BillingClient = Java.use("com.android.billingclient.api.BillingClient");
-        var StateListener = Java.use("com.android.billingclient.api.BillingClientStateListener");
-        var PurchaseListener = Java.use("com.android.billingclient.api.PurchasesUpdatedListener");
-        var ResponseListener = Java.use("com.android.billingclient.api.ProductDetailsResponseListener");
-        var QueryParams = Java.use("com.android.billingclient.api.QueryProductDetailsParams");
-        var QueryProduct = Java.use("com.android.billingclient.api.QueryProductDetailsParams$Product");
-        var BillingFlowParams = Java.use("com.android.billingclient.api.BillingFlowParams");
-        var FlowProductParams = Java.use("com.android.billingclient.api.BillingFlowParams$ProductDetailsParams");
-        var ProductDetails = Java.use("com.android.billingclient.api.ProductDetails");
-        var OfferDetails = Java.use("com.android.billingclient.api.ProductDetails$SubscriptionOfferDetails");
-        var PricingPhase = Java.use("com.android.billingclient.api.ProductDetails$PricingPhase");
-        var OneTimeOffer = Java.use("com.android.billingclient.api.ProductDetails$OneTimePurchaseOfferDetails");
+        // A dedicated ClassFactory bound to the module loader keeps every
+        // generated callback class and interface inside that loader. Mixing
+        // loaders causes ClassNotFoundException / cast failures.
+        var factory = Java.ClassFactory.get(loader);
+        var CF = factory;
+
+        var BillingClient = CF.use("com.android.billingclient.api.BillingClient");
+        var StateListener = CF.use("com.android.billingclient.api.BillingClientStateListener");
+        var PurchaseListener = CF.use("com.android.billingclient.api.PurchasesUpdatedListener");
+        var ResponseListener = CF.use("com.android.billingclient.api.ProductDetailsResponseListener");
+        var QueryParams = CF.use("com.android.billingclient.api.QueryProductDetailsParams");
+        var QueryProduct = CF.use("com.android.billingclient.api.QueryProductDetailsParams$Product");
+        var BillingFlowParams = CF.use("com.android.billingclient.api.BillingFlowParams");
+        var FlowProductParams = CF.use("com.android.billingclient.api.BillingFlowParams$ProductDetailsParams");
+        var ProductDetails = CF.use("com.android.billingclient.api.ProductDetails");
+        var OfferDetails = CF.use("com.android.billingclient.api.ProductDetails$SubscriptionOfferDetails");
+        var PricingPhase = CF.use("com.android.billingclient.api.ProductDetails$PricingPhase");
+        var OneTimeOffer = CF.use("com.android.billingclient.api.ProductDetails$OneTimePurchaseOfferDetails");
+        var Purchase = CF.use("com.android.billingclient.api.Purchase");
+        var AckParams = CF.use("com.android.billingclient.api.AcknowledgePurchaseParams");
+        var AckListener = CF.use("com.android.billingclient.api.AcknowledgePurchaseResponseListener");
 
         var client = null;
         var products = [];
         var returnedIds = {};
+        var queried = {};
         var batchErrors = [];
         var responseCode = -1;
         var debugMessage = "";
-        var completed = false;
+        var tasks = [];
+        var currentTask = null;
         var passiveWaitDone = !CONFIG.passiveCapture;
+        var inappScheduled = false;
 
         var initialIds = Array.isArray(CONFIG.productIds) ? CONFIG.productIds.slice() : [];
-        var queriedSet = {};
-        for (var i = 0; i < initialIds.length; i++) queriedSet[initialIds[i]] = true;
+        for (var i = 0; i < initialIds.length; i++) queried[initialIds[i]] = true;
+        if (initialIds.length > 0) enqueueBatches(initialIds, "subs");
 
-        var tasks = [];
         function enqueueBatches(ids, productType) {
             for (var start = 0; start < ids.length; start += 20) {
                 tasks.push({
@@ -213,19 +243,11 @@ Java.perform(function () {
             }
         }
 
-        if (initialIds.length > 0) {
-            enqueueBatches(initialIds, "subs");
-        }
-
-        var inappScheduled = false;
-        var taskCounter = 0;
-
         function finish(error) {
             if (completed) return;
-            completed = true;
             try { if (client != null) client.endConnection(); } catch (_) { }
             var capturedList = Object.keys(capturedMap);
-            var allQueried = Object.keys(queriedSet);
+            var allQueried = Object.keys(queried);
             var missing = [];
             for (var i = 0; i < allQueried.length; i++) {
                 if (!returnedIds[allQueried[i]]) missing.push(allQueried[i]);
@@ -244,12 +266,16 @@ Java.perform(function () {
             publish(result);
         }
 
+        setTimeout(function () {
+            if (!completed) finish("Timeout interno do script Frida.");
+        }, 75000);
+
         function enqueueCapturedAndMaybeInapp() {
             var capturedKeys = Object.keys(capturedMap);
             var newCaptured = [];
             for (var i = 0; i < capturedKeys.length; i++) {
-                if (!queriedSet[capturedKeys[i]]) {
-                    queriedSet[capturedKeys[i]] = true;
+                if (!queried[capturedKeys[i]]) {
+                    queried[capturedKeys[i]] = true;
                     newCaptured.push(capturedKeys[i]);
                 }
             }
@@ -259,7 +285,7 @@ Java.perform(function () {
             }
             if (CONFIG.queryInapp && !inappScheduled) {
                 inappScheduled = true;
-                var allIds = Object.keys(queriedSet);
+                var allIds = Object.keys(queried);
                 var unreturned = [];
                 for (var j = 0; j < allIds.length; j++) {
                     if (!returnedIds[allIds[j]]) unreturned.push(allIds[j]);
@@ -272,93 +298,86 @@ Java.perform(function () {
             return false;
         }
 
-        function parseProduct(product, productType) {
-            var productId = text(product.getProductId());
+        function parseProduct(pd, productType) {
+            var productId = text(pd.getProductId());
             returnedIds[productId] = true;
             var item = {
                 productId: productId,
                 productType: productType,
-                title: text(product.getTitle()),
-                description: text(product.getDescription()),
+                title: text(pd.getTitle()),
+                description: text(pd.getDescription()),
                 offers: []
             };
             if (productType === "inapp") {
-                var oneTimeObj = product.getOneTimePurchaseOfferDetails();
-                if (oneTimeObj != null) {
-                    var oneTime = Java.cast(oneTimeObj, OneTimeOffer);
-                    item.oneTimeOffer = {
-                        price: text(oneTime.getFormattedPrice()),
-                        priceMicros: Number(text(oneTime.getPriceAmountMicros())),
-                        currencyCode: text(oneTime.getPriceCurrencyCode())
-                    };
+                try {
+                    var oneTimeObj = pd.getOneTimePurchaseOfferDetails();
+                    if (oneTimeObj != null) {
+                        var oneTime = Java.cast(oneTimeObj, OneTimeOffer);
+                        item.oneTimeOffer = {
+                            price: text(oneTime.getFormattedPrice()),
+                            priceMicros: Number(text(oneTime.getPriceAmountMicros())),
+                            currencyCode: text(oneTime.getPriceCurrencyCode())
+                        };
+                    }
+                } catch (oneTimeError) {
+                    log("ONE_TIME_ERROR:" + oneTimeError);
                 }
             }
-            var offersObject = product.getSubscriptionOfferDetails();
-            if (offersObject != null) {
-                var offers = Java.cast(offersObject, List);
-                for (var k = 0; k < offers.size(); k++) {
-                    var offer = Java.cast(offers.get(k), OfferDetails);
-                    var phasesObject = offer.getPricingPhases().getPricingPhaseList();
-                    var phases = Java.cast(phasesObject, List);
-                    var offerData = {
-                        basePlanId: text(offer.getBasePlanId()),
-                        offerId: text(offer.getOfferId()),
-                        tags: [],
-                        phases: [],
-                        trial: false,
-                        trialPeriod: "",
-                        afterTrialPrice: ""
-                    };
-                    var tagsObject = offer.getOfferTags();
-                    if (tagsObject != null) {
-                        var tags = Java.cast(tagsObject, List);
-                        for (var t = 0; t < tags.size(); t++) offerData.tags.push(text(tags.get(t)));
+            try {
+                var offersObject = pd.getSubscriptionOfferDetails();
+                if (offersObject != null) {
+                    var offers = Java.cast(offersObject, List);
+                    for (var k = 0; k < offers.size(); k++) {
+                        var offer = Java.cast(offers.get(k), OfferDetails);
+                        var phasesObject = offer.getPricingPhases().getPricingPhaseList();
+                        var phases = Java.cast(phasesObject, List);
+                        var offerData = {
+                            basePlanId: text(offer.getBasePlanId()),
+                            offerId: text(offer.getOfferId()),
+                            token: text(offer.getOfferToken()),
+                            tags: [],
+                            phases: [],
+                            trial: false,
+                            trialPeriod: "",
+                            afterTrialPrice: ""
+                        };
+                        try {
+                            var tagsObject = offer.getOfferTags();
+                            if (tagsObject != null) {
+                                var tags = Java.cast(tagsObject, List);
+                                for (var t = 0; t < tags.size(); t++) offerData.tags.push(text(tags.get(t)));
+                            }
+                        } catch (tagError) {
+                            log("TAG_ERROR:" + tagError);
+                        }
+                        for (var p = 0; p < phases.size(); p++) {
+                            var phase = Java.cast(phases.get(p), PricingPhase);
+                            var micros = Number(text(phase.getPriceAmountMicros()));
+                            offerData.phases.push({
+                                price: text(phase.getFormattedPrice()),
+                                priceMicros: micros,
+                                period: text(phase.getBillingPeriod()),
+                                cycleCount: phase.getBillingCycleCount(),
+                                recurrenceMode: phase.getRecurrenceMode()
+                            });
+                        }
+                        if (offerData.phases.length > 1
+                                && offerData.phases[0].priceMicros === 0
+                                && offerData.phases[1].priceMicros > 0) {
+                            offerData.trial = true;
+                            offerData.trialPeriod = offerData.phases[0].period;
+                            offerData.afterTrialPrice = offerData.phases[1].price;
+                        }
+                        item.offers.push(offerData);
                     }
-                    for (var p = 0; p < phases.size(); p++) {
-                        var phase = Java.cast(phases.get(p), PricingPhase);
-                        var micros = Number(text(phase.getPriceAmountMicros()));
-                        offerData.phases.push({
-                            price: text(phase.getFormattedPrice()),
-                            priceMicros: micros,
-                            period: text(phase.getBillingPeriod()),
-                            cycleCount: phase.getBillingCycleCount(),
-                            recurrenceMode: phase.getRecurrenceMode()
-                        });
-                    }
-                    if (offerData.phases.length > 1
-                            && offerData.phases[0].priceMicros === 0
-                            && offerData.phases[1].priceMicros > 0) {
-                        offerData.trial = true;
-                        offerData.trialPeriod = offerData.phases[0].period;
-                        offerData.afterTrialPrice = offerData.phases[1].price;
-                    }
-                    item.offers.push(offerData);
                 }
+            } catch (offerError) {
+                log("OFFER_ERROR:" + offerError);
             }
             return item;
         }
 
-        function waitForPassiveIds(pollsLeft, foundAny) {
-            if (foundAny || Object.keys(capturedMap).length > 0) {
-                setTimeout(function () {
-                    Java.perform(function () {
-                        if (enqueueCapturedAndMaybeInapp()) runNextTask();
-                        else finish(null);
-                    });
-                }, 2000);
-                return;
-            }
-            if (pollsLeft <= 0) {
-                finish(null);
-                return;
-            }
-            setTimeout(function () {
-                waitForPassiveIds(pollsLeft - 1, Object.keys(capturedMap).length > 0);
-            }, 500);
-        }
-
-        var currentTask = null;
-        var sharedResponseListener = Java.registerClass({
+        var sharedResponseListener = CF.registerClass({
             name: classPrefix + "Details_" + suffix,
             implements: [ResponseListener],
             methods: {
@@ -388,11 +407,26 @@ Java.perform(function () {
             }
         }).$new();
 
+        function waitForPassiveIds(pollsLeft) {
+            var found = Object.keys(capturedMap).length > 0;
+            if (found || pollsLeft <= 0) {
+                setTimeout(function () {
+                    Java.perform(function () {
+                        if (enqueueCapturedAndMaybeInapp()) runNextTask();
+                        else finish(null);
+                    });
+                }, found ? 1500 : 0);
+                return;
+            }
+            setTimeout(function () { waitForPassiveIds(pollsLeft - 1); }, 500);
+        }
+
         function runNextTask() {
+            if (completed) return;
             if (tasks.length === 0) {
                 if (!passiveWaitDone) {
                     passiveWaitDone = true;
-                    waitForPassiveIds(36, Object.keys(capturedMap).length > 0);
+                    waitForPassiveIds(36);
                     return;
                 }
                 if (enqueueCapturedAndMaybeInapp()) {
@@ -406,15 +440,18 @@ Java.perform(function () {
             currentTask = tasks.shift();
             var batch = ArrayList.$new();
             for (var i = 0; i < currentTask.ids.length; i++) {
-                batch.add(QueryProduct.newBuilder()
-                    .setProductId(currentTask.ids[i])
-                    .setProductType(currentTask.productType)
-                    .build());
+                var productBuilder = QueryProduct.newBuilder();
+                productBuilder.setProductId(currentTask.ids[i]);
+                productBuilder.setProductType(currentTask.productType);
+                batch.add(productBuilder.build());
             }
-            var params = QueryParams.newBuilder().setProductList(batch).build();
+            var paramsBuilder = QueryParams.newBuilder();
+            paramsBuilder.setProductList(batch);
+            var params = paramsBuilder.build();
             client.queryProductDetailsAsync(params, sharedResponseListener);
         }
 
+        // ---------------------------------------------------------- launch mode
         function findActiveActivity() {
             try {
                 var at = ActivityThread.currentActivityThread();
@@ -433,7 +470,8 @@ Java.perform(function () {
         }
 
         function launchBillingForProduct(pd, productType) {
-            var builder = FlowProductParams.newBuilder().setProductDetails(pd);
+            var builder = FlowProductParams.newBuilder();
+            builder.setProductDetails(pd);
             if (productType === "subs") {
                 var offersObj = pd.getSubscriptionOfferDetails();
                 if (offersObj == null) {
@@ -460,9 +498,7 @@ Java.perform(function () {
                         }
                     }
                 }
-                if (chosen == null && offers.size() > 0) {
-                    chosen = Java.cast(offers.get(0), OfferDetails);
-                }
+                if (chosen == null && offers.size() > 0) chosen = Java.cast(offers.get(0), OfferDetails);
                 if (chosen == null) {
                     fail("Oferta não encontrada para " + CONFIG.targetProduct);
                     return;
@@ -472,11 +508,13 @@ Java.perform(function () {
 
             var pdpList = ArrayList.$new();
             pdpList.add(builder.build());
-            var flowParams = BillingFlowParams.newBuilder().setProductDetailsParamsList(pdpList).build();
+            var flowBuilder = BillingFlowParams.newBuilder();
+            flowBuilder.setProductDetailsParamsList(pdpList);
+            var flowParams = flowBuilder.build();
 
             var mainHandler = Handler.$new(Looper.getMainLooper());
             var launchAttempts = 10;
-            var launchRunnable = Java.registerClass({
+            var launchRunnable = CF.registerClass({
                 name: classPrefix + "Launch_" + suffix,
                 implements: [Runnable],
                 methods: {
@@ -510,19 +548,22 @@ Java.perform(function () {
         function runLaunchMode() {
             var pType = CONFIG.targetType || "subs";
             var batch = ArrayList.$new();
-            batch.add(QueryProduct.newBuilder()
-                .setProductId(CONFIG.targetProduct)
-                .setProductType(pType)
-                .build());
-            var params = QueryParams.newBuilder().setProductList(batch).build();
-            var listener = Java.registerClass({
+            var productBuilder = QueryProduct.newBuilder();
+            productBuilder.setProductId(CONFIG.targetProduct);
+            productBuilder.setProductType(pType);
+            batch.add(productBuilder.build());
+            var paramsBuilder = QueryParams.newBuilder();
+            paramsBuilder.setProductList(batch);
+            var params = paramsBuilder.build();
+            var listener = CF.registerClass({
                 name: classPrefix + "LaunchDetails_" + suffix,
                 implements: [ResponseListener],
                 methods: {
                     onProductDetailsResponse: function (billingResult, detailsList) {
                         var code = billingResult.getResponseCode();
                         if (code !== 0 || detailsList == null) {
-                            fail("Falha ao consultar produto para checkout (" + code + "): " + text(billingResult.getDebugMessage()), code);
+                            fail("Falha ao consultar produto para checkout (" + code + "): "
+                                    + text(billingResult.getDebugMessage()), code);
                             return;
                         }
                         var details = Java.cast(detailsList, List);
@@ -530,19 +571,15 @@ Java.perform(function () {
                             fail("Produto não retornou detalhes no Google Play: " + CONFIG.targetProduct);
                             return;
                         }
-                        var pd = Java.cast(details.get(0), ProductDetails);
-                        launchBillingForProduct(pd, pType);
+                        launchBillingForProduct(Java.cast(details.get(0), ProductDetails), pType);
                     }
                 }
             }).$new();
             client.queryProductDetailsAsync(params, listener);
         }
 
-        var Purchase = Java.use("com.android.billingclient.api.Purchase");
-        var AckParams = Java.use("com.android.billingclient.api.AcknowledgePurchaseParams");
-        var AckListener = Java.use("com.android.billingclient.api.AcknowledgePurchaseResponseListener");
-
-        var ackListener = Java.registerClass({
+        // ------------------------------------------------------------- purchase
+        var ackListener = CF.registerClass({
             name: classPrefix + "Ack_" + suffix,
             implements: [AckListener],
             methods: {
@@ -552,7 +589,7 @@ Java.perform(function () {
             }
         }).$new();
 
-        var purchaseListener = Java.registerClass({
+        var purchaseListener = CF.registerClass({
             name: classPrefix + "Purchases_" + suffix,
             implements: [PurchaseListener],
             methods: {
@@ -565,20 +602,25 @@ Java.perform(function () {
                             try {
                                 var p = Java.cast(list.get(i), Purchase);
                                 if (!p.isAcknowledged()) {
-                                    var ack = AckParams.newBuilder().setPurchaseToken(p.getPurchaseToken()).build();
-                                    client.acknowledgePurchase(ack, ackListener);
+                                    var ackBuilder = AckParams.newBuilder();
+                                    ackBuilder.setPurchaseToken(p.getPurchaseToken());
+                                    client.acknowledgePurchase(ackBuilder.build(), ackListener);
                                 }
-                            } catch (e) {
-                                log("ACK_ERROR:" + e);
+                            } catch (ackError) {
+                                log("ACK_ERROR:" + ackError);
                             }
                         }
                     }
                 }
             }
         }).$new();
-        client = BillingClient.newBuilder(context).setListener(purchaseListener).enablePendingPurchases().build();
 
-        var stateListener = Java.registerClass({
+        var clientBuilder = BillingClient.newBuilder(context);
+        clientBuilder.setListener(purchaseListener);
+        try { clientBuilder.enablePendingPurchases(); } catch (_) { }
+        client = clientBuilder.build();
+
+        var stateListener = CF.registerClass({
             name: classPrefix + "State_" + suffix,
             implements: [StateListener],
             methods: {
@@ -591,10 +633,15 @@ Java.perform(function () {
                     }
                     log("BILLING_CONNECTED:" + CONFIG.requestId);
                     var mainHandler = Handler.$new(Looper.getMainLooper());
-                    var queryRunnable = Java.registerClass({
+                    var queryRunnable = CF.registerClass({
                         name: classPrefix + "Query_" + suffix,
                         implements: [Runnable],
-                        methods: { run: function () { if (isLaunchMode) runLaunchMode(); else runNextTask(); } }
+                        methods: {
+                            run: function () {
+                                if (isLaunchMode) runLaunchMode();
+                                else runNextTask();
+                            }
+                        }
                     }).$new();
                     mainHandler.post(queryRunnable);
                 },
@@ -609,7 +656,7 @@ Java.perform(function () {
     function waitForApplication(retries) {
         Java.perform(function () {
             try {
-                var app = Java.use("android.app.ActivityThread").currentApplication();
+                var app = ActivityThread.currentApplication();
                 if (app != null) {
                     runQuery();
                     return;
