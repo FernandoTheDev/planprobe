@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pp_bg">#05080F</color>
+    <color name="pp_bg_deep">#03050A</color>
+    <color name="pp_accent">#39D2F5</color>
+    <color name="pp_accent_dim">#1B7E93</color>
+    <color name="pp_icon_bg">#071019</color>
+</resources>
