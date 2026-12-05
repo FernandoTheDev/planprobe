@@ -1,0 +1,28 @@
+# Build outputs
+build/
+*.apk
+*.idsig
+*.dex
+*.class
+*.jar
+!libs/classes.jar
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local configuration and secrets
+*.keystore
+*.jks
+local.properties
+.env
+host/*.log
+out/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
