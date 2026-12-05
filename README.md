@@ -425,3 +425,5 @@ tools/
   caminho.
 - Em dispositivos sem root, o app ainda lista e analisa APKs, mas não inicia o
   `frida-server`.
+
+[discord.gg/codenexus](discord.gg/codenexus)
